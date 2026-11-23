@@ -138,9 +138,19 @@ describe("Alerts 的故障提示", () => {
 
     expect(recovered).toHaveLength(1);
     expect(recovered[0]?.kind).toBe("recovered");
+    expect(recovered[0]?.body).toContain("「自家服务器」");
     expect(alerts.evaluate(input({ failure: null }))).toEqual([]);
 
     expect(alerts.evaluate(input({ failure }))).toHaveLength(1);
+  });
+
+  it("恢复提示沿用故障期间的中继名", () => {
+    const alerts = new Alerts({ repeatSeconds: 600, conflictRepeatSeconds: 0 });
+
+    alerts.evaluate(input({ failure, relayName: "relay-a" }));
+    const recovered = alerts.evaluate(input({ failure: null, relayName: "" }));
+
+    expect(recovered[0]?.body).toContain("「relay-a」");
   });
 
   it("恢复时窗口不在前台，则留到聚焦后再提示", () => {

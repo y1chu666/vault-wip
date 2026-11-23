@@ -57,6 +57,8 @@ export class Alerts {
   private failureNotifiedAt: number | null = null;
   private pendingRecovery = false;
   private wasFailing = false;
+  /** 故障期间的中继名：恢复提示在故障消失之后才发出，届时按现状取名字已取不到。 */
+  private failureRelayName = "";
 
   constructor(private readonly settings: AlertSettings) {}
 
@@ -143,12 +145,14 @@ export class Alerts {
     }
 
     this.pendingRecovery = false;
-    return [recoveredNotice(input.relayName)];
+    const relayName = this.failureRelayName === "" ? input.relayName : this.failureRelayName;
+    return [recoveredNotice(relayName)];
   }
 
   private trackFailure(input: AlertInput): void {
     if (input.failure !== null) {
       this.wasFailing = true;
+      this.failureRelayName = input.relayName;
       return;
     }
 
