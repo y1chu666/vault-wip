@@ -377,6 +377,29 @@ describe("采集与上报", () => {
 
     expect(env.relay.requests).toHaveLength(0);
     expect(env.snapshot().diagnostics.events.join("\n")).toContain("采集失败");
+    // git 本身可用，只是它在这个目录里没有工作可做，不归入「找不到 git」。
+    expect(env.snapshot().collectFailure).toBeNull();
+  });
+
+  it("仓库目录不存在时归为目录问题", async () => {
+    const env = await fixture();
+    rmSync(env.vaultRoot, { recursive: true, force: true });
+
+    await env.engine.tick("timer");
+
+    expect(env.snapshot().collectFailure).toBe("directory");
+    expect(env.snapshot().diagnostics.events.join("\n")).toContain("仓库目录不可用");
+  });
+
+  it("采集成功时记下实际使用的 git 可执行文件", async () => {
+    const env = await fixture();
+
+    await env.engine.tick("timer");
+
+    const snapshot = env.snapshot();
+    expect(snapshot.collectFailure).toBeNull();
+    expect(snapshot.diagnostics.gitExecutable).toBeTruthy();
+    expect(snapshot.diagnostics.gitVersion).toContain("git version");
   });
 });
 

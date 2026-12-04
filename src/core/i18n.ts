@@ -103,6 +103,7 @@ export const ENGLISH = {
   "采集时间": "Collected at",
   "耗时": "Duration",
   "git 版本": "Git version",
+  "git 路径": "Git path",
   "未知": "unknown",
   "无": "none",
   "地址": "Address",
@@ -136,7 +137,7 @@ export const ENGLISH = {
   "对端设备": "Peers",
   "在线对端": "Peers online",
   "冲突": "Conflicts",
-  "可用中继": "Relays online",
+  "可用中继": "Relays available",
   "{count} 秒前": "{count}s ago",
   "{count} 分钟前": "{count} min ago",
   "{count} 小时前": "{count} h ago",
@@ -329,6 +330,11 @@ export const ENGLISH = {
   "git 未在 {seconds} 秒内返回，本次采集放弃":
     "git did not return within {seconds} seconds; this collection is abandoned",
   "无法执行 {executable}：{reason}": "cannot run {executable}: {reason}",
+  "未找到 git：已尝试 PATH 与 {paths}": "git not found; tried PATH and {paths}",
+  "仓库目录不可用：{path}": "vault folder unavailable: {path}",
+  "Git 不可用": "git unavailable",
+  "仓库目录不可用": "vault folder unavailable",
+  "远端查询失败：{reason}": "remote query failed: {reason}",
   "git 不可用，请检查 git 可执行文件路径设置":
     "git is not available; check the git executable path in the settings",
   "读取仓库状态失败：{detail}": "reading the repository status failed: {detail}",
@@ -519,8 +525,8 @@ export const ENGLISH = {
     "When left empty, other devices refer to this device by fingerprint alone.",
   "仓库别名。设备在注册时按此名称请求频道，同一仓库的各设备应当写同一个名字。":
     "Vault alias. Devices request the channel under this name at registration; every device of the same vault should write the same name.",
-  "git 可执行文件路径，留空表示从 PATH 中查找。":
-    "Path to the git executable; leave empty to look it up in PATH.",
+  "git 可执行文件路径。留空时依次在 PATH 与常见安装位置中查找。":
+    "Path to the git executable. When empty, it is looked up in PATH and then in common install locations.",
   "定时采集间隔（秒）。": "Interval between scheduled collections, in seconds.",
   "窗口失焦超过该秒数后改用下面的间隔，0 表示不降频。":
     "After the window has lost focus for this many seconds, the interval below is used; 0 means no slowdown.",

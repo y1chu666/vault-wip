@@ -7,8 +7,12 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import {
   CollectError,
+  GitLocator,
+  GitNotFoundError,
+  VaultDirectoryError,
   collectStatus,
   createCommandRunner,
+  gitCandidates,
   gitVersion,
   normalizePath,
   parseRawDiff,
@@ -632,5 +636,144 @@ describe("真实仓库上的采集", () => {
     const runner = createCommandRunner(script, 200);
 
     await expect(gitVersion(runner, directory)).rejects.toThrow(/未在 1 秒内返回/);
+  });
+});
+
+describe("查找 git 可执行文件", () => {
+  /** 造一份查找器，探测结果由用例给定，探测记录留存以便断言。 */
+  function locate(options: {
+    readonly configured?: string;
+    readonly platform?: string;
+    readonly env?: Readonly<Record<string, string | undefined>>;
+    readonly usable?: readonly string[];
+    readonly directoryExists?: boolean;
+    readonly now?: () => number;
+  }) {
+    const probes: string[] = [];
+    const locator = new GitLocator({
+      configured: options.configured ?? "",
+      platform: options.platform ?? "linux",
+      env: options.env ?? {},
+      probe: (executable) => {
+        probes.push(executable);
+        return Promise.resolve((options.usable ?? []).includes(executable));
+      },
+      directoryExists: () => Promise.resolve(options.directoryExists ?? true),
+      ...(options.now === undefined ? {} : { now: options.now }),
+    });
+    return { locator, probes };
+  }
+
+  it("设置里给了路径就直接采用，不做探测", async () => {
+    const { locator, probes } = locate({ configured: "/opt/git/bin/git" });
+
+    const location = await locator.locate("/vault");
+
+    expect(location).toEqual({ executable: "/opt/git/bin/git", source: "setting" });
+    expect(probes).toHaveLength(0);
+  });
+
+  it("PATH 里能找到时不再试候选路径", async () => {
+    const { locator, probes } = locate({ usable: ["git"] });
+
+    const location = await locator.locate("/vault");
+
+    expect(location).toEqual({ executable: "git", source: "path" });
+    expect(probes).toEqual(["git"]);
+  });
+
+  it("PATH 找不到时按平台候选路径逐条尝试", async () => {
+    const { locator, probes } = locate({ usable: ["/usr/bin/git"] });
+
+    const location = await locator.locate("/vault");
+
+    expect(location).toEqual({ executable: "/usr/bin/git", source: "candidate" });
+    expect(probes).toEqual(["git", "/usr/local/bin/git", "/usr/bin/git"]);
+  });
+
+  it("找到之后不再重复探测", async () => {
+    const { locator, probes } = locate({ usable: ["git"] });
+
+    await locator.locate("/vault");
+    await locator.locate("/vault");
+
+    expect(probes).toEqual(["git"]);
+    expect(locator.current()?.executable).toBe("git");
+  });
+
+  it("全都找不到时说明试过哪些位置", async () => {
+    const { locator } = locate({});
+
+    await expect(locator.locate("/vault")).rejects.toBeInstanceOf(GitNotFoundError);
+    await expect(locator.locate("/vault")).rejects.toThrow(/PATH/);
+    await expect(locator.locate("/vault")).rejects.toThrow(/\/usr\/bin\/git/);
+  });
+
+  it("目录不存在时按目录问题报告", async () => {
+    const { locator } = locate({ directoryExists: false });
+
+    await expect(locator.locate("/vault")).rejects.toBeInstanceOf(VaultDirectoryError);
+  });
+
+  it("失败的结论在间隔内复用，过期后重新探测", async () => {
+    let now = 1_000;
+    const { locator, probes } = locate({ now: () => now });
+
+    await expect(locator.locate("/vault")).rejects.toBeInstanceOf(GitNotFoundError);
+    const attempted = probes.length;
+    await expect(locator.locate("/vault")).rejects.toBeInstanceOf(GitNotFoundError);
+    expect(probes).toHaveLength(attempted);
+
+    now += 60_000;
+    await expect(locator.locate("/vault")).rejects.toBeInstanceOf(GitNotFoundError);
+    expect(probes.length).toBeGreaterThan(attempted);
+  });
+
+  it("重置之后立即重新探测", async () => {
+    const { locator, probes } = locate({});
+    await expect(locator.locate("/vault")).rejects.toBeInstanceOf(GitNotFoundError);
+    const attempted = probes.length;
+
+    locator.reset();
+
+    await expect(locator.locate("/vault")).rejects.toBeInstanceOf(GitNotFoundError);
+    expect(probes.length).toBeGreaterThan(attempted);
+  });
+});
+
+describe("各平台的候选路径", () => {
+  it("Windows 由环境变量拼出常见安装位置", () => {
+    const candidates = gitCandidates("win32", {
+      ProgramFiles: "C:\\Program Files",
+      "ProgramFiles(x86)": "C:\\Program Files (x86)",
+      LOCALAPPDATA: "C:\\Users\\example\\AppData\\Local",
+      ProgramData: "C:\\ProgramData",
+      USERPROFILE: "C:\\Users\\example",
+    });
+
+    expect(candidates).toEqual([
+      "C:\\Program Files\\Git\\cmd\\git.exe",
+      "C:\\Program Files (x86)\\Git\\cmd\\git.exe",
+      "C:\\Users\\example\\AppData\\Local\\Programs\\Git\\cmd\\git.exe",
+      "C:\\ProgramData\\chocolatey\\bin\\git.exe",
+      "C:\\Users\\example\\scoop\\shims\\git.exe",
+    ]);
+  });
+
+  it("缺少环境变量时跳过对应的位置", () => {
+    const candidates = gitCandidates("win32", { ProgramFiles: "C:\\Program Files" });
+
+    expect(candidates).toEqual(["C:\\Program Files\\Git\\cmd\\git.exe"]);
+  });
+
+  it("同一目录不重复列出", () => {
+    const candidates = gitCandidates("win32", { ProgramFiles: "C:\\Git", "ProgramFiles(x86)": "C:\\Git" });
+
+    expect(candidates).toEqual(["C:\\Git\\Git\\cmd\\git.exe"]);
+  });
+
+  it("macOS 与 Linux 各有自己的固定路径", () => {
+    expect(gitCandidates("darwin", {})).toContain("/opt/homebrew/bin/git");
+    expect(gitCandidates("linux", {})).toContain("/snap/bin/git");
   });
 });

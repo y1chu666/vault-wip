@@ -4,6 +4,7 @@
 // 输出解析与进程调用分开，解析部分以固定文本为输入，便于逐条固定行为；
 // 检查与比较一律使用归一后的路径，避免同一文件在不同平台上被判为两个。
 import { execFile } from "node:child_process";
+import { win32 } from "node:path";
 
 import { decodeText, decodePaths } from "./text.js";
 import { t } from "./i18n.js";
@@ -37,6 +38,45 @@ export class CollectError extends Error {
     this.name = "CollectError";
   }
 }
+
+/**
+ * 进程根本起不来。
+ *
+ * 系统对「可执行文件不存在」与「工作目录不存在」给出同一个 ENOENT，两者要分开
+ * 判断，因此把错误码留在这里，供上层核对目录之后再决定怎么说。
+ */
+export class CommandStartError extends CollectError {
+  /** 启动失败的可执行文件。 */
+  readonly executable: string;
+  /** 系统错误码，例如 ENOENT。 */
+  readonly code: string;
+
+  constructor(executable: string, code: string, message: string) {
+    super(message);
+    this.name = "CommandStartError";
+    this.executable = executable;
+    this.code = code;
+  }
+}
+
+/** 各处都找不到可用的 git。 */
+export class GitNotFoundError extends CollectError {
+  constructor(message: string) {
+    super(message);
+    this.name = "GitNotFoundError";
+  }
+}
+
+/** 仓库目录不可访问。 */
+export class VaultDirectoryError extends CollectError {
+  constructor(message: string) {
+    super(message);
+    this.name = "VaultDirectoryError";
+  }
+}
+
+/** 本轮采集失败属于哪一类，供状态栏措辞。 */
+export type CollectFailureKind = "git" | "directory";
 
 /** 单条改动的种类。 */
 export type ChangeKind = "modified" | "added" | "deleted" | "renamed" | "unmerged" | "untracked";
@@ -210,7 +250,13 @@ export function createCommandRunner(gitPath: string, timeoutMs = COLLECT_TIMEOUT
           }
           if (typeof error.code === "string") {
             // 进程根本起不来时错误码是字符串，例如可执行文件不存在。
-            reject(new CollectError(t("无法执行 {executable}：{reason}", { executable, reason: error.message })));
+            reject(
+              new CommandStartError(
+                executable,
+                error.code,
+                t("无法执行 {executable}：{reason}", { executable, reason: error.message }),
+              ),
+            );
             return;
           }
           // 非零退出码交给调用方判断：不同子命令下它的含义不同。
@@ -218,6 +264,138 @@ export function createCommandRunner(gitPath: string, timeoutMs = COLLECT_TIMEOUT
         },
       );
     });
+}
+
+/**
+ * 按平台列出常见安装位置里的 git。
+ *
+ * 只收各安装器的默认落点：自定义目录无从猜测，交给设置里的路径处理。前缀取自
+ * 环境变量，不写死盘符与用户名。
+ */
+export function gitCandidates(
+  platform: string,
+  env: Readonly<Record<string, string | undefined>>,
+): string[] {
+  const candidates: string[] = [];
+
+  if (platform === "win32") {
+    const roots: ReadonlyArray<readonly [string | undefined, readonly string[]]> = [
+      [env.ProgramFiles, ["Git", "cmd", "git.exe"]],
+      [env["ProgramFiles(x86)"], ["Git", "cmd", "git.exe"]],
+      [env.LOCALAPPDATA, ["Programs", "Git", "cmd", "git.exe"]],
+      [env.ProgramData, ["chocolatey", "bin", "git.exe"]],
+      [env.USERPROFILE, ["scoop", "shims", "git.exe"]],
+    ];
+    for (const [root, rest] of roots) {
+      if (root === undefined || root === "") {
+        continue;
+      }
+      const candidate = win32.join(root, ...rest);
+      if (!candidates.includes(candidate)) {
+        candidates.push(candidate);
+      }
+    }
+    return candidates;
+  }
+
+  if (platform === "darwin") {
+    return ["/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"];
+  }
+  if (platform === "linux") {
+    return ["/usr/local/bin/git", "/usr/bin/git", "/snap/bin/git", "/var/lib/flatpak/exports/bin/git"];
+  }
+  return ["/usr/local/bin/git", "/usr/bin/git"];
+}
+
+/** 找到的 git 可执行文件及其来源。 */
+export interface GitLocation {
+  /** 交给子进程的可执行文件名或路径。 */
+  readonly executable: string;
+  /** 来源：设置、PATH，或候选路径。 */
+  readonly source: "setting" | "path" | "candidate";
+}
+
+/** 查找 git 所需的手段，全部留成参数，便于用例不必真的调用 git。 */
+export interface GitLocatorOptions {
+  /** 设置里写的路径；空串表示由本模块自行查找。 */
+  readonly configured: string;
+  /** 平台标识，取 process.platform。 */
+  readonly platform: string;
+  /** 环境变量，取 process.env。 */
+  readonly env: Readonly<Record<string, string | undefined>>;
+  /** 试着运行某个可执行文件；能正常运行且退出码为零才算可用。 */
+  readonly probe: (executable: string, cwd: string) => Promise<boolean>;
+  /** 工作目录是否存在，用来区分两种失败。 */
+  readonly directoryExists: (path: string) => Promise<boolean>;
+  /** 取当前时刻，用于失败结果的缓存。 */
+  readonly now?: () => number;
+}
+
+/**
+ * 失败结果的重查间隔。
+ *
+ * 定时采集与焦点、保存都会触发重试，每次都扫一遍候选路径没有必要；一分钟之内
+ * 复用上次的结论，到期再重新查找。
+ */
+const FAILURE_RETRY_MS = 60_000;
+
+/** 确定使用哪个 git：设置优先，其次 PATH，最后是各平台的常见安装位置。 */
+export class GitLocator {
+  private readonly options: GitLocatorOptions;
+  private located: GitLocation | null = null;
+  private failure: CollectError | null = null;
+  private failedAt = 0;
+
+  constructor(options: GitLocatorOptions) {
+    this.options = options;
+  }
+
+  /** 已找到的位置；尚未找到时为 null。 */
+  current(): GitLocation | null {
+    return this.located;
+  }
+
+  /** 丢弃缓存：配置变更或运行中启动失败时调用。 */
+  reset(): void {
+    this.located = null;
+    this.failure = null;
+    this.failedAt = 0;
+  }
+
+  /** 找出可用的 git；全部失败时抛出说明原因的 {@link CollectError}。 */
+  async locate(cwd: string): Promise<GitLocation> {
+    if (this.options.configured !== "") {
+      return { executable: this.options.configured, source: "setting" };
+    }
+    if (this.located !== null) {
+      return this.located;
+    }
+    const now = this.options.now?.() ?? Date.now();
+    if (this.failure !== null && now - this.failedAt < FAILURE_RETRY_MS) {
+      throw this.failure;
+    }
+
+    if (await this.options.probe("git", cwd)) {
+      this.located = { executable: "git", source: "path" };
+      return this.located;
+    }
+
+    const candidates = gitCandidates(this.options.platform, this.options.env);
+    for (const candidate of candidates) {
+      if (await this.options.probe(candidate, cwd)) {
+        this.located = { executable: candidate, source: "candidate" };
+        return this.located;
+      }
+    }
+
+    // 两种失败在系统层面同样是 ENOENT，靠目录是否存在来分辨。
+    const failure = (await this.options.directoryExists(cwd))
+      ? new GitNotFoundError(t("未找到 git：已尝试 PATH 与 {paths}", { paths: candidates.join(t("、")) }))
+      : new VaultDirectoryError(t("仓库目录不可用：{path}", { path: cwd }));
+    this.failure = failure;
+    this.failedAt = now;
+    throw failure;
+  }
 }
 
 /** 检查 git 是否可用，并返回其版本。 */

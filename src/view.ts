@@ -377,6 +377,7 @@ export class WipView extends ItemView {
       [t("采集时间"), clockText(snapshot.diagnostics.collectedAt)],
       [t("耗时"), collectMillisText(snapshot.diagnostics.collectMillis)],
       [t("git 版本"), snapshot.diagnostics.gitVersion ?? t("未知")],
+      [t("git 路径"), snapshot.diagnostics.gitExecutable ?? t("未知")],
     ]);
 
     heading(pane, t("本机计数"));
@@ -611,13 +612,14 @@ export class WipView extends ItemView {
 function overviewStats(parent: HTMLElement, snapshot: EngineSnapshot): void {
   const grid = parent.createDiv({ cls: "vault-wip-stats" });
   stat(grid, String(snapshot.local?.count ?? 0), t("本机改动"));
+  stat(grid, String(snapshot.conflicts.length), t("冲突"));
   const active = snapshot.peers.filter(
     (peer) => !snapshot.revoked.some((entry) => entry.fingerprint === peer.fingerprint),
   );
   const online = active.filter((peer) => isOnline(peer.collectedAt)).length;
   stat(grid, `${String(online)}/${String(active.length)}`, t("在线对端"));
-  stat(grid, String(snapshot.conflicts.length), t("冲突"));
-  stat(grid, String(snapshot.relays.filter((relay) => relay.lastFailure === null).length), t("可用中继"));
+  const reachable = snapshot.relays.filter((relay) => relay.lastFailure === null).length;
+  stat(grid, `${String(reachable)}/${String(snapshot.relays.length)}`, t("可用中继"));
 }
 
 /** 一个数字配一行说明。 */

@@ -5,6 +5,8 @@
 //
 // 中继联系不上时不会让判断「看起来一切正常」：此时继续沿用上一次取回的状态，
 // 并在诊断里如实写明失败，界面上也照此显示。
+import { stat } from "node:fs/promises";
+
 import { Alerts, type FailureState, type Notice } from "./alerts.js";
 import { Cadence, type Trigger } from "./cadence.js";
 import type { Config } from "./config.js";
@@ -22,9 +24,14 @@ import { t } from "./i18n.js";
 import { queryRemote as runRemoteQuery, remoteQueryDue, type RemoteQueryResult } from "./remote.js";
 import {
   CollectError,
+  CommandStartError,
+  GitLocator,
+  GitNotFoundError,
+  VaultDirectoryError,
   collectStatus,
   createCommandRunner,
   gitVersion,
+  type CollectFailureKind,
   type CommandRunner,
 } from "./git.js";
 import type { DeviceKey } from "./identity.js";
@@ -113,6 +120,8 @@ export interface Diagnostics {
   readonly collectedAt: string | null;
   readonly collectMillis: number | null;
   readonly gitVersion: string | null;
+  /** 实际使用的 git 可执行文件；尚未确定时为 null。 */
+  readonly gitExecutable: string | null;
   /** 序号推进中的异常，只含同一序号给出两份内容的情形。 */
   readonly anomalies: readonly SequenceAnomaly[];
   /** 舍弃的对端记录，最新的在后。 */
@@ -134,6 +143,8 @@ export interface EngineSnapshot {
   readonly relays: readonly RelayStatus[];
   readonly contentKeyId: string;
   readonly retired: boolean;
+  /** 最近一轮采集因何失败；采集正常时为 null。 */
+  readonly collectFailure: CollectFailureKind | null;
   /** 有中继处于降级传输。 */
   readonly degraded: boolean;
   /** 最近一次远端查询的结果；尚未查过为 null。只在本机界面上显示。 */
@@ -168,13 +179,16 @@ export class Engine {
   private state: EngineState;
   private cadence: Cadence;
   private alerts: Alerts;
-  private runner: CommandRunner;
+  private locator: GitLocator;
+  private runner: CommandRunner | null = null;
   private clients: RelayClient[];
 
   private local: StatusPayload | null = null;
   private collectedAt: Date | null = null;
   private collectMillis: number | null = null;
   private gitVersionText: string | null = null;
+  private gitPathText: string | null = null;
+  private collectFailure: CollectFailureKind | null = null;
   private conflicts: Conflict[] = [];
   private anomalies: SequenceAnomaly[] = [];
   private dropped: DroppedRecord[] = [];
@@ -204,7 +218,7 @@ export class Engine {
     this.clients = [];
     this.cadence = new Cadence(this.config.collect, () => this.clock());
     this.alerts = new Alerts(this.config.notify);
-    this.runner = createCommandRunner(this.config.collect.git);
+    this.locator = this.createLocator(this.config.collect.git);
     this.rebuildClients();
   }
 
@@ -245,7 +259,11 @@ export class Engine {
     this.config = config;
     this.cadence = new Cadence(config.collect, () => this.clock());
     this.alerts = new Alerts(config.notify);
-    this.runner = createCommandRunner(config.collect.git);
+    this.locator = this.createLocator(config.collect.git);
+    this.runner = null;
+    this.gitVersionText = null;
+    this.gitPathText = null;
+    this.collectFailure = null;
     this.rebuildClients();
     this.options.onChange?.();
   }
@@ -258,6 +276,47 @@ export class Engine {
   /** 下一次定时采集应当间隔多少秒。 */
   nextTimerSeconds(): number {
     return this.cadence.timerSeconds();
+  }
+
+  /** 按配置构造查找器：设置给了路径就直接用，否则按平台查找。 */
+  private createLocator(configured: string): GitLocator {
+    return new GitLocator({
+      configured,
+      platform: process.platform,
+      env: process.env,
+      probe: async (executable, cwd) => {
+        try {
+          const result = await createCommandRunner(executable)(["--version"], cwd);
+          return result.code === 0;
+        } catch {
+          return false;
+        }
+      },
+      directoryExists: async (path) => {
+        try {
+          return (await stat(path)).isDirectory();
+        } catch {
+          return false;
+        }
+      },
+      now: () => this.clock(),
+    });
+  }
+
+  /**
+   * 取本次使用的命令执行方式。
+   *
+   * 查找放在首次使用时进行：装配阶段不碰进程，页面先出来，git 查找失败也只影响
+   * 采集，不挡住插件加载。
+   */
+  private async commandRunner(): Promise<CommandRunner> {
+    if (this.runner !== null) {
+      return this.runner;
+    }
+    const location = await this.locator.locate(this.options.vaultRoot);
+    this.gitPathText = location.executable;
+    this.runner = createCommandRunner(location.executable);
+    return this.runner;
   }
 
   /** 当前的全部现状。 */
@@ -274,6 +333,7 @@ export class Engine {
       relays: this.clients.map((client) => this.relayStatusOf(client)),
       contentKeyId: this.contentKey.id,
       retired: this.state.retired,
+      collectFailure: this.collectFailure,
       degraded: this.clients.some((client) => client.degraded),
       remote: this.remote,
       remoteQueriedAt: this.remoteQueriedAt === null ? null : formatRfc3339(this.remoteQueriedAt),
@@ -281,6 +341,7 @@ export class Engine {
         collectedAt: this.collectedAt === null ? null : formatRfc3339(this.collectedAt),
         collectMillis: this.collectMillis,
         gitVersion: this.gitVersionText,
+        gitExecutable: this.gitPathText,
         anomalies: [...this.anomalies],
         dropped: [...this.dropped],
         events: [...this.events],
@@ -313,7 +374,8 @@ export class Engine {
     if (this.stopped) {
       return;
     }
-    this.remote = await runRemoteQuery(this.runner, this.options.vaultRoot, this.config.query.remote);
+    const runner = await this.commandRunner();
+    this.remote = await runRemoteQuery(runner, this.options.vaultRoot, this.config.query.remote);
     this.remoteQueriedAt = this.now();
     this.options.onChange?.();
   }
@@ -536,7 +598,20 @@ export class Engine {
       content = await this.collect();
       this.local = content;
       this.collectedAt = this.now();
+      this.collectFailure = null;
     } catch (error) {
+      this.collectFailure =
+        error instanceof GitNotFoundError
+          ? "git"
+          : error instanceof VaultDirectoryError
+            ? "directory"
+            : null;
+      if (error instanceof CommandStartError) {
+        // 运行中起不来，可能是可执行文件被移走或磁盘暂时不可用；下一轮重新查找。
+        this.locator.reset();
+        this.runner = null;
+        this.gitPathText = null;
+      }
       this.note(t("采集失败：{reason}", { reason: describe(error) }));
     } finally {
       this.collectMillis = this.clock() - started;
@@ -560,18 +635,23 @@ export class Engine {
         this.config.query.intervalSeconds,
       )
     ) {
-      await this.queryRemote();
+      try {
+        await this.queryRemote();
+      } catch (error) {
+        this.note(t("远端查询失败：{reason}", { reason: describe(error) }));
+      }
     }
     this.options.onChange?.();
   }
 
   /** 采集一次仓库状态，整理成记录内容。 */
   private async collect(): Promise<StatusPayload> {
+    const runner = await this.commandRunner();
     if (this.gitVersionText === null) {
-      this.gitVersionText = await gitVersion(this.runner, this.options.vaultRoot);
+      this.gitVersionText = await gitVersion(runner, this.options.vaultRoot);
     }
 
-    const collected = await collectStatus(this.runner, this.options.vaultRoot);
+    const collected = await collectStatus(runner, this.options.vaultRoot);
     return buildStatusPayload({
       label: this.config.device.name,
       changes: collected.changes,

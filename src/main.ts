@@ -478,6 +478,11 @@ export function statusText(snapshot: EngineSnapshot | null, configError: string 
   }
 
   const parts: string[] = [];
+  if (snapshot.collectFailure === "git") {
+    parts.push(t("Git 不可用"));
+  } else if (snapshot.collectFailure === "directory") {
+    parts.push(t("仓库目录不可用"));
+  }
   if (snapshot.relays.length === 0) {
     parts.push(t("未配置中继"));
   } else {

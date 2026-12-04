@@ -63,7 +63,7 @@ export interface RelaySettings {
 
 /** 采集配置。 */
 export interface CollectSettings {
-  /** git 可执行文件路径；留空表示从 PATH 中查找。 */
+  /** git 可执行文件路径；留空时依次在 PATH 与常见安装位置中查找。 */
   readonly git: string;
   /** 定时采集间隔（秒）。 */
   readonly intervalSeconds: number;
@@ -284,7 +284,7 @@ name = ""
 alias = ${quote(alias)}
 
 [collect]
-# ${t("git 可执行文件路径，留空表示从 PATH 中查找。")}
+# ${t("git 可执行文件路径。留空时依次在 PATH 与常见安装位置中查找。")}
 git = ""
 # ${t("定时采集间隔（秒）。")}
 interval_seconds = ${DEFAULT_INTERVAL_SECONDS}
